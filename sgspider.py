@@ -40,6 +40,16 @@ DEFAULT_MAX_BACKOFF = 60  # seconds; cap for exponential backoff and Retry-After
 DEFAULT_DOWNLOAD_TIMEOUT = 30000  # 30 seconds for image downloads
 DEFAULT_PAGE_LOAD_TIMEOUT = 60000  # 60 seconds for page loads
 DEFAULT_MAX_ALBUM_PAGES = 0  # Limit album loading iterations (0 = unlimited)
+# Browser engine: "firefox" (default) or "chromium". On non-Debian systems
+# (Gentoo/Horcrux, OpenRC, etc.) Playwright's bundled Chromium often can't run
+# because its deps installer is apt-only and the Chromium build pins Ubuntu
+# library versions (ICU, libjpeg.so.8, libsystemd); Playwright's Firefox has no
+# such problem. After `playwright install <engine>`.
+DEFAULT_BROWSER_ENGINE = "firefox"
+# Optional Chromium channel when browser_engine=chromium: "" uses Playwright's
+# bundled Chromium; "chrome"/"msedge"/"chromium" drives a system-installed
+# browser instead (useful where the bundled Chromium's libraries are missing).
+DEFAULT_BROWSER_CHANNEL = ""
 DEFAULT_BROWSER_RESTART_INTERVAL = 50  # Restart browser every N opened albums to manage memory
 DEFAULT_RECENT_PERIOD = "30"  # Album feed period: /photos/sg/recent/<period>/ (e.g. "all", "30")
 # Parallel image downloads from the image CDN. Measured 2026-10-20 on hacktheplanet
@@ -197,6 +207,8 @@ class SGSpider:
         self.download_timeout = DEFAULT_DOWNLOAD_TIMEOUT
         self.page_load_timeout = DEFAULT_PAGE_LOAD_TIMEOUT
         self.max_album_pages = DEFAULT_MAX_ALBUM_PAGES
+        self.browser_engine = DEFAULT_BROWSER_ENGINE
+        self.browser_channel = DEFAULT_BROWSER_CHANNEL
         self.browser_restart_interval = DEFAULT_BROWSER_RESTART_INTERVAL
         self.recent_period = DEFAULT_RECENT_PERIOD
         self.download_concurrency = DEFAULT_DOWNLOAD_CONCURRENCY
@@ -233,6 +245,13 @@ class SGSpider:
             self.download_timeout = s.getint("download_timeout", self.download_timeout)
             self.page_load_timeout = s.getint("page_load_timeout", self.page_load_timeout)
             self.max_album_pages = s.getint("max_album_pages", self.max_album_pages)
+            self.browser_engine = (os.environ.get("SGSPIDER_BROWSER_ENGINE")
+                                   or s.get("browser_engine", self.browser_engine)).strip().lower()
+            if self.browser_engine not in ("firefox", "chromium"):
+                print(f"  Unknown browser_engine '{self.browser_engine}', using firefox")
+                self.browser_engine = "firefox"
+            self.browser_channel = (os.environ.get("SGSPIDER_BROWSER_CHANNEL")
+                                    or s.get("browser_channel", self.browser_channel)).strip()
             self.browser_restart_interval = s.getint("browser_restart_interval", self.browser_restart_interval)
             self.recent_period = s.get("recent_period", self.recent_period).strip().strip("/") or DEFAULT_RECENT_PERIOD
             self.download_concurrency = max(1, s.getint("download_concurrency", self.download_concurrency))
@@ -304,12 +323,27 @@ class SGSpider:
         """Initialize the browser with anti-detection settings."""
         self.playwright = playwright
         print(f"System architecture: {platform.machine()}")
-        print("Launching Playwright Chromium browser...")
 
         with self.profiler.phase("browser start"):
-            self.browser = playwright.chromium.launch(
-                headless=self.headless,
-                args=[
+            if self.browser_engine == "firefox":
+                print("Launching Playwright Firefox browser...")
+                # Firefox takes prefs, not Chromium flags. Reduce automation
+                # tells and WebRTC; pages are only read for links.
+                self.browser = playwright.firefox.launch(
+                    headless=self.headless,
+                    firefox_user_prefs={
+                        "dom.webdriver.enabled": False,
+                        "useAutomationExtension": False,
+                        "media.peerconnection.enabled": False,
+                        "general.useragent.override": USER_AGENT,
+                    },
+                )
+            else:
+                channel_note = f" (channel={self.browser_channel})" if self.browser_channel else ""
+                print(f"Launching Playwright Chromium browser{channel_note}...")
+                chromium_kwargs = dict(
+                    headless=self.headless,
+                    args=[
                     "--no-sandbox",
                     "--disable-dev-shm-usage",
                     # Comprehensive GPU disabling
@@ -344,10 +378,15 @@ class SGSpider:
                     "--ignore-certificate-errors-spki-list",
                     "--allow-running-insecure-content",
                     "--disable-web-security",
-                ],
-            )
+                    ],
+                )
+                self.browser = playwright.chromium.launch(
+                    channel=self.browser_channel or None,
+                    **chromium_kwargs,
+                )
 
             self.context = self.browser.new_context(
+                ignore_https_errors=True,
                 viewport={"width": 1440, "height": 900},
                 user_agent=USER_AGENT,
             )
