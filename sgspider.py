@@ -51,7 +51,25 @@ DEFAULT_BROWSER_ENGINE = "firefox"
 # browser instead (useful where the bundled Chromium's libraries are missing).
 DEFAULT_BROWSER_CHANNEL = ""
 DEFAULT_BROWSER_RESTART_INTERVAL = 50  # Restart browser every N opened albums to manage memory
-DEFAULT_RECENT_PERIOD = "30"  # Album feed period: /photos/sg/recent/<period>/ (e.g. "all", "30")
+DEFAULT_RECENT_PERIOD = "30"  # Album feed period: feed_url_template's {period} (e.g. "all", "30")
+# Feeds to collect, comma-separated, each filled into feed_url_template's {feed}.
+# The site splits its photo feeds by set type: "sg" lists only "SG Set" albums,
+# "girls" lists the daily "Photoset of the Day", "hopefuls" lists Hopeful Sets
+# (/members/... URLs). Reading only "sg" silently missed every Photoset of the
+# Day (one new album every day), so both are collected by default.
+DEFAULT_FEEDS = "sg,girls"
+DEFAULT_FEED_URL_TEMPLATE = "/photos/{feed}/recent/{period}/"
+# Album page paths accepted from the feeds (regex on the URL path). Group 1 = model,
+# group 2 = numeric album id, group 3 = album slug (may be empty on the site).
+DEFAULT_ALBUM_URL_PATTERN = r"^/(?:girls|members)/([^/]+)/album/(\d+)/([^/]*)/?$"
+# Feed pages come from the site's own paging endpoint (<feed>?partial=true&offset=N),
+# read over the logged-in browser context; false = scroll/click "Load more" instead.
+DEFAULT_FEED_USE_PARTIAL = True
+# Silent-rot guard (see write_health): warn and exit non-zero when a run looks like
+# it under-collected.
+DEFAULT_GUARD_MIN_FEED_ALBUMS = 1   # a feed listing fewer albums than this is broken
+DEFAULT_GUARD_DROP_RATIO = 0.5      # feed count below this x its recent median (same period)
+DEFAULT_GUARD_ZERO_NEW_RUNS = 2     # this many feed runs in a row with no new album
 # Parallel image downloads from the image CDN. Measured 2026-10-20 on hacktheplanet
 # (one cold album per level): 4 -> ~10 s/album, 8 -> ~5 s, 16 -> ~2.2 s, 24 -> ~2 s,
 # no HTTP errors at any level; the goofys write side stays ~5-6 MB/s at any level.
@@ -61,7 +79,7 @@ DEFAULT_ALBUM_DELAY_MAX = 0.0
 DEFAULT_SKIP_COMPLETED_ALBUMS = True
 DEFAULT_BLOCK_PAGE_ASSETS = True  # don't render images/fonts/media on listing pages
 DEFAULT_FEED_WAIT_TIMEOUT = 5000  # ms to wait for more albums after load-more/scroll
-DEFAULT_FEED_MAX_IDLE = 2  # stop scrolling after N attempts that load nothing new
+DEFAULT_FEED_MAX_IDLE = 3  # (scroll fallback) stop after N attempts that load nothing new
 DEFAULT_ALBUM_WAIT_TIMEOUT = 15000  # ms to wait for an album's photo links to appear
 
 USER_AGENT = (
@@ -211,6 +229,16 @@ class SGSpider:
         self.browser_channel = DEFAULT_BROWSER_CHANNEL
         self.browser_restart_interval = DEFAULT_BROWSER_RESTART_INTERVAL
         self.recent_period = DEFAULT_RECENT_PERIOD
+        self.feeds = [f.strip() for f in DEFAULT_FEEDS.split(",") if f.strip()]
+        self.feed_url_template = DEFAULT_FEED_URL_TEMPLATE
+        self.album_url_pattern = re.compile(DEFAULT_ALBUM_URL_PATTERN)
+        self.feed_use_partial = DEFAULT_FEED_USE_PARTIAL
+        self.guard_min_feed_albums = DEFAULT_GUARD_MIN_FEED_ALBUMS
+        self.guard_drop_ratio = DEFAULT_GUARD_DROP_RATIO
+        self.guard_zero_new_runs = DEFAULT_GUARD_ZERO_NEW_RUNS
+        self.health_file = Path(__file__).parent / ".sgspider.health.json"
+        self.feed_stats = {}      # feed -> albums listed this run
+        self.feed_errors = []     # problems seen while reading the feeds
         self.download_concurrency = DEFAULT_DOWNLOAD_CONCURRENCY
         self.album_delay_min = DEFAULT_ALBUM_DELAY_MIN
         self.album_delay_max = DEFAULT_ALBUM_DELAY_MAX
@@ -254,6 +282,13 @@ class SGSpider:
                                     or s.get("browser_channel", self.browser_channel)).strip()
             self.browser_restart_interval = s.getint("browser_restart_interval", self.browser_restart_interval)
             self.recent_period = s.get("recent_period", self.recent_period).strip().strip("/") or DEFAULT_RECENT_PERIOD
+            self.feeds = [f.strip().strip("/") for f in s.get("feeds", ",".join(self.feeds)).split(",") if f.strip()]
+            self.feed_url_template = s.get("feed_url_template", self.feed_url_template).strip() or DEFAULT_FEED_URL_TEMPLATE
+            self.album_url_pattern = re.compile(s.get("album_url_pattern", self.album_url_pattern.pattern).strip())
+            self.feed_use_partial = s.getboolean("feed_use_partial", self.feed_use_partial)
+            self.guard_min_feed_albums = s.getint("guard_min_feed_albums", self.guard_min_feed_albums)
+            self.guard_drop_ratio = s.getfloat("guard_drop_ratio", self.guard_drop_ratio)
+            self.guard_zero_new_runs = s.getint("guard_zero_new_runs", self.guard_zero_new_runs)
             self.download_concurrency = max(1, s.getint("download_concurrency", self.download_concurrency))
             self.album_delay_min = max(0.0, s.getfloat("album_delay_min", self.album_delay_min))
             self.album_delay_max = max(self.album_delay_min, s.getfloat("album_delay_max", self.album_delay_max))
@@ -263,7 +298,15 @@ class SGSpider:
             self.feed_max_idle = max(1, s.getint("feed_max_idle", self.feed_max_idle))
             self.album_wait_timeout = s.getint("album_wait_timeout", self.album_wait_timeout)
 
+        # One-off overrides without editing the ini, e.g. a full backfill:
+        #   SGSPIDER_RECENT_PERIOD=all python3 sgspider.py
+        if os.environ.get("SGSPIDER_RECENT_PERIOD"):
+            self.recent_period = os.environ["SGSPIDER_RECENT_PERIOD"].strip().strip("/")
+        if os.environ.get("SGSPIDER_FEEDS"):
+            self.feeds = [f.strip() for f in os.environ["SGSPIDER_FEEDS"].split(",") if f.strip()]
+
         print("Configuration loaded.")
+        print(f"  feeds={','.join(self.feeds)} recent_period={self.recent_period}")
         print(
             f"  download_concurrency={self.download_concurrency} "
             f"album_delay={self.album_delay_min}-{self.album_delay_max}s "
@@ -831,6 +874,95 @@ class SGSpider:
         print("Session expired, re-authenticating...")
         return self.login()
 
+    # ------------------------------------------------------------------ feed
+
+    def normalize_album_url(self, href: str):
+        """Canonical album URL for an href from a feed page, or None if it is not an album link.
+
+        Only links on the site itself whose path matches album_url_pattern count; share
+        links (twitter.com/share?url=..., mailto:) and other pages are dropped.
+        """
+        if not href:
+            return None
+        href = href.strip()
+        parsed = urlparse(href)
+        if parsed.scheme and parsed.scheme not in ("http", "https"):
+            return None
+        host = (parsed.hostname or "").lower()
+        base = urlparse(self.base_url)
+        if host and host != (base.hostname or "").lower() and not (
+                host == "suicidegirls.com" or host.endswith(".suicidegirls.com")):
+            return None
+        path = parsed.path
+        if not self.album_url_pattern.match(path):
+            return None
+        if not path.endswith("/"):
+            path += "/"
+        return f"{base.scheme}://{base.netloc}{path}"
+
+    def parse_feed_page(self, html: str) -> tuple:
+        """(album URLs in page order, last_page flag or None) from a feed page / partial."""
+        urls = []
+        for href in re.findall(r'href\s*=\s*["\']([^"\']+)["\']', html or ""):
+            url = self.normalize_album_url(href.replace("&amp;", "&"))
+            if url and url not in urls:
+                urls.append(url)
+        flags = re.findall(r'data-last-page\s*=\s*["\']([^"\']*)["\']', html or "")
+        last = any(f.strip().lower() == "true" for f in flags) if flags else None
+        return urls, last
+
+    def feed_url(self, feed: str) -> str:
+        return self.base_url + self.feed_url_template.format(feed=feed, period=self.recent_period)
+
+    def _collect_feed_partial(self, feed: str) -> list:
+        """Page through the feed's own paging endpoint until it reports the last page.
+
+        Returns None if the endpoint gives nothing usable on the first page, so the caller
+        can fall back to the browser's "Load more" button.
+        """
+        url = self.feed_url(feed)
+        sep = "&" if "?" in url else "?"
+        albums, offset, pages = [], 0, 0
+        while True:
+            if self.max_album_pages > 0 and pages >= self.max_album_pages:
+                print(f"  {feed}: page limit ({self.max_album_pages}) reached")
+                break
+
+            def fetch(off=offset):
+                resp = self.page.request.get(f"{url}{sep}partial=true&offset={off}",
+                                             timeout=self.page_load_timeout)
+                if resp.status in (429,) or resp.status >= 500:
+                    raise RetryableError(f"HTTP {resp.status} on feed page",
+                                      parse_retry_after(resp.headers.get("retry-after")))
+                if resp.status != 200:
+                    raise PermanentError(f"HTTP {resp.status} on feed page")
+                return resp.text()
+
+            html = self.retry_operation(fetch, f"load {feed} feed page at offset {offset}")
+            if html is None or html is False:
+                if pages == 0:
+                    return None
+                self.feed_errors.append(f"{feed}: feed page at offset {offset} failed; list may be incomplete")
+                break
+            urls, last = self.parse_feed_page(html)
+            pages += 1
+            new = [u for u in urls if u not in albums]
+            if pages == 1 and not urls:
+                return None
+            albums.extend(new)
+            if pages % 20 == 0:
+                print(f"  {feed}: {len(albums)} albums after {pages} pages...", flush=True)
+            if last or not urls:
+                break
+            if not new:
+                # The endpoint ignored the offset (served the same albums again): stop
+                # instead of looping forever, and say so.
+                self.feed_errors.append(f"{feed}: paging returned no new albums at offset {offset}")
+                break
+            offset += len(urls)
+        print(f"  {feed}: {len(albums)} albums from {pages} feed pages")
+        return albums
+
     def _feed_state(self):
         return self.page.evaluate(
             "() => [document.querySelectorAll(\"a[href*='/album/']\").length, document.body.scrollHeight]"
@@ -850,99 +982,89 @@ class SGSpider:
         except PlaywrightTimeout:
             return False
 
-    def collect_album_urls(self) -> list:
-        """Navigate to the photos feed, load all of it and collect album URLs."""
-        print("\n=== Collecting Album URLs ===")
-        with self.profiler.phase("feed load+scroll"):
-            def load_albums_page():
-                self.page.goto(
-                    f"{self.base_url}/photos/sg/recent/{self.recent_period}/", wait_until="domcontentloaded"
-                )
-                self.dismiss_age_gate()
-                if "server error" in self.page.content().lower():
-                    raise Exception("Server error on photos page")
-                return True
+    def _collect_feed_browser(self, feed: str) -> list:
+        """Fallback: open the feed in the browser and click "Load more" until it is gone."""
+        def load_albums_page():
+            self.page.goto(self.feed_url(feed), wait_until="domcontentloaded")
+            self.dismiss_age_gate()
+            if "server error" in self.page.content().lower():
+                raise Exception("Server error on photos page")
+            return True
 
-            if not self.retry_operation(load_albums_page, "load photos page"):
-                print("Failed to load photos page.")
-                return []
+        if not self.retry_operation(load_albums_page, f"load {feed} photos page"):
+            self.feed_errors.append(f"{feed}: could not load the feed page")
+            return []
 
-            if self.max_album_pages > 0:
-                print(f"Scrolling to load albums (limited to {self.max_album_pages} iterations)...")
-            else:
-                print("Scrolling to load albums...")
-            print("Progress: [", end="", flush=True)
-
-            idle = 0
-            pages_loaded = 0
-            limit_reached = False
-            while idle < self.feed_max_idle:
-                if self.max_album_pages > 0 and pages_loaded >= self.max_album_pages:
-                    limit_reached = True
-                    break
-                pages_loaded += 1
-                try:
-                    before = self._feed_state()
-                    load_more = self.page.locator("#load-more").first
-                    if load_more.is_visible() and load_more.is_enabled():
-                        load_more.click(timeout=10000)
-                        mark = "."
-                    else:
-                        self.page.evaluate("window.scrollTo(0, document.body.scrollHeight);")
-                        mark = "s"
-                    if self._wait_for_feed_growth(before):
-                        print(mark, end="", flush=True)
-                        idle = 0
-                    else:
-                        print("x", end="", flush=True)
-                        idle += 1
-                except Exception:
+        print(f"  {feed}: loading feed in the browser ", end="", flush=True)
+        idle = 0
+        pages_loaded = 0
+        while idle < self.feed_max_idle:
+            if self.max_album_pages > 0 and pages_loaded >= self.max_album_pages:
+                print(" LIMIT REACHED", end="")
+                break
+            pages_loaded += 1
+            try:
+                before = self._feed_state()
+                load_more = self.page.locator("#load-more").first
+                has_button = load_more.count() > 0 and load_more.is_visible() and load_more.is_enabled()
+                if has_button:
+                    load_more.click(timeout=10000)
+                    mark = "."
+                else:
+                    self.page.evaluate("window.scrollTo(0, document.body.scrollHeight);")
+                    mark = "s"
+                if self._wait_for_feed_growth(before):
+                    print(mark, end="", flush=True)
+                    idle = 0
+                else:
                     print("x", end="", flush=True)
                     idle += 1
+            except Exception:
+                print("x", end="", flush=True)
+                idle += 1
+        print(f" ({pages_loaded} iterations)")
+        urls, _ = self.parse_feed_page(self.page.content())
+        return urls
 
-            suffix = " - LIMIT REACHED" if limit_reached else ""
-            print(f"] ({pages_loaded} iterations{suffix})")
-
-            print("Extracting album URLs...", flush=True)
-            sharing_patterns = [
-                "twitter.com", "mailto:", "facebook.com", "pinterest.com",
-                "reddit.com", "tumblr.com", "instagram.com", "/share?",
-                "?&body=", "share=", "intent/tweet",
-            ]
-            all_hrefs = self.page.evaluate(
-                "() => Array.from(document.querySelectorAll('a[href]')).map(a => a.href)"
-            )
-            print(f"Found {len(all_hrefs)} total links, filtering...", flush=True)
-
-            album_urls = []
-            seen = set()
-            for href in all_hrefs:
-                if not href or "/girls/" not in href or "/album/" not in href:
-                    continue
-                if any(pattern in href.lower() for pattern in sharing_patterns):
-                    continue
-                if urlparse(self.base_url).netloc.split(":")[0] not in href and "suicidegirls.com" not in href:
-                    continue
-                href = href.replace("http://www.suicidegirls.com", "https://www.suicidegirls.com")
-                if href not in seen:
-                    seen.add(href)
-                    album_urls.append(href)
-
-        print(f"Found {len(album_urls)} unique albums.", flush=True)
+    def collect_album_urls(self) -> list:
+        """Collect album URLs from every configured feed (all pages of each)."""
+        print("\n=== Collecting Album URLs ===")
+        self.feed_stats = {}
+        album_urls = []
+        with self.profiler.phase("feed load"):
+            for feed in self.feeds:
+                urls = None
+                if self.feed_use_partial:
+                    try:
+                        urls = self._collect_feed_partial(feed)
+                    except Exception as e:
+                        print(f"  {feed}: paging endpoint failed ({e}); using the browser")
+                    if urls is None:
+                        self.feed_errors.append(f"{feed}: paging endpoint gave no albums; used the browser fallback")
+                if urls is None:
+                    urls = self._collect_feed_browser(feed)
+                self.feed_stats[feed] = len(urls)
+                for u in urls:
+                    if u not in album_urls:
+                        album_urls.append(u)
+        print(f"Found {len(album_urls)} unique albums "
+              f"({', '.join(f'{k}={v}' for k, v in self.feed_stats.items())}).", flush=True)
         return album_urls
 
     def parse_album_url(self, url: str) -> tuple:
-        """Parse an album URL into (girl_name, album_name)."""
+        """Parse an album URL into (model name, album dir name).
+
+        The site sometimes publishes an album with an empty slug (/girls/x/album/123//);
+        the album id is used as its folder name then, never the model's own folder.
+        """
         try:
+            m = self.album_url_pattern.match(urlparse(url).path)
+            if m and len(m.groups()) >= 3:
+                girl, album_id, slug = m.group(1), m.group(2), m.group(3)
+                return girl, (slug or album_id)
             parts = [p for p in urlparse(url).path.split("/") if p]
-            # Expected: ['girls', 'USERNAME', 'album', 'ID', 'ALBUM_NAME']
-            if len(parts) >= 5 and parts[0] == "girls" and parts[2] == "album":
-                return parts[1], parts[4]
-            if "/girls/" in url and "/album/" in url:
-                girl = url.split("/girls/")[1].split("/")[0]
-                album_parts = url.split("/album/")[1].split("/")
-                album = album_parts[1] if len(album_parts) >= 2 else "unknown"
-                return girl, album
+            if len(parts) >= 4 and parts[2] == "album":
+                return parts[1], (parts[4] if len(parts) >= 5 else parts[3])
         except Exception:
             pass
         return "unknown", "unknown"
@@ -1145,6 +1267,79 @@ class SGSpider:
             self.mark_album_complete(album_url, filenames)
         return (downloaded, False, True)
 
+    # ------------------------------------------------------------------ health guard
+
+    def evaluate_health(self, prev: dict, feed_stats: dict, new_albums: list, failed_albums: int,
+                        completed_run: bool, now: float = None) -> dict:
+        """Build this run's health record and its warnings (pure: no I/O).
+
+        Catches the ways this scraper has rotted silently: a feed that lists nothing, a
+        feed whose count collapses against its own recent history, many runs in a row
+        that find nothing new, albums that failed, and runs that stopped early.
+        """
+        now = time.time() if now is None else now
+        prev = prev or {}
+        history = [h for h in prev.get("history", []) if isinstance(h, dict)]
+        warnings = []
+        for feed in self.feeds:
+            count = feed_stats.get(feed, 0)
+            if count < self.guard_min_feed_albums:
+                warnings.append(f"feed '{feed}' ({self.recent_period}) listed {count} albums")
+                continue
+            past = sorted(h["feeds"][feed] for h in history[-7:]
+                          if h.get("period") == self.recent_period and feed in h.get("feeds", {}))
+            if past:
+                median = past[len(past) // 2]
+                if median > 0 and count < self.guard_drop_ratio * median:
+                    warnings.append(f"feed '{feed}' listed {count} albums, recent runs listed ~{median}")
+        streak = 0 if new_albums else int(prev.get("zero_new_streak", 0)) + 1
+        last_new = now if new_albums else prev.get("last_new_album_at")
+        if streak >= self.guard_zero_new_runs > 0:
+            since = (time.strftime("%Y-%m-%d", time.localtime(last_new)) if last_new else "never")
+            warnings.append(f"no new albums in {streak} runs in a row (last new album: {since})")
+        if failed_albums:
+            warnings.append(f"{failed_albums} album(s) failed to download completely")
+        warnings.extend(self.feed_errors)
+        if not completed_run:
+            warnings.append("run stopped before processing every album")
+        entry = {"ts": int(now), "period": self.recent_period, "feeds": dict(feed_stats),
+                 "new_albums": len(new_albums)}
+        return {
+            "last_run": int(now),
+            "period": self.recent_period,
+            "feeds": dict(feed_stats),
+            "albums_listed": sum(feed_stats.values()),
+            "new_albums": len(new_albums),
+            "new_album_list": list(new_albums)[:200],
+            "failed_albums": failed_albums,
+            "zero_new_streak": streak,
+            "last_new_album_at": int(last_new) if last_new else None,
+            "warnings": warnings,
+            "ok": not warnings,
+            "history": (history + [entry])[-60:],
+        }
+
+    def write_health(self, record: dict):
+        """Persist the health record (read by the daily email) and print its warnings."""
+        try:
+            tmp = self.health_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(record, indent=1, sort_keys=True))
+            os.replace(tmp, self.health_file)
+        except Exception as e:
+            print(f"Warning: could not write health file: {e}")
+        print("\n=== Health check ===")
+        print(f"  feeds: {record['feeds']}  new albums: {record['new_albums']}")
+        for w in record["warnings"]:
+            print(f"  HEALTH WARNING: {w}")
+        if record["ok"]:
+            print("  OK")
+
+    def read_health(self) -> dict:
+        try:
+            return json.loads(self.health_file.read_text())
+        except Exception:
+            return {}
+
     # ------------------------------------------------------------------ resume state
 
     def save_state(self, albums: list, current_index: int, total_downloaded: int):
@@ -1154,6 +1349,10 @@ class SGSpider:
             "current_index": current_index,
             "total_downloaded": total_downloaded,
             "timestamp": time.time(),
+            "period": self.recent_period,
+            "feed_stats": self.feed_stats,
+            "new_albums": getattr(self, "_new_albums", []),
+            "failed_albums": getattr(self, "_failed_total", 0),
         }
         try:
             with open(self.state_file, "w") as f:
@@ -1241,12 +1440,15 @@ class SGSpider:
                 self.stop_browser()
         return results
 
-    def run(self, album_urls: list = None):
+    def run(self, album_urls: list = None) -> bool:
         """Main entry point - run the spider.
 
         Args:
             album_urls: Optional list of specific album URLs to process.
-                        If not provided, collects albums from the feed.
+                        If not provided, collects albums from the feeds.
+
+        Returns True when the run was healthy. Feed runs write the health record
+        (.sgspider.health.json) that the silent-rot guard and the daily email use.
         """
         print("=" * 60)
         print("SGSpider - Starting")
@@ -1259,6 +1461,10 @@ class SGSpider:
         start_index = 0
         total_downloaded = 0
         albums = None
+        feed_run = not album_urls
+        self._new_albums = []
+        self._failed_total = 0
+        completed = False
 
         if saved_state and not album_urls:
             state_age_hours = (time.time() - saved_state.get("timestamp", 0)) / 3600
@@ -1271,6 +1477,11 @@ class SGSpider:
                     print(f"  State saved {state_age_hours:.1f} hours ago")
                     print(f"  Resuming at album {start_index + 1} of {len(albums)}")
                     print(f"  Previously downloaded: {total_downloaded} images")
+                    # The health record describes the run that collected this list.
+                    self.recent_period = saved_state.get("period", self.recent_period)
+                    self.feed_stats = saved_state.get("feed_stats") or {}
+                    self._new_albums = list(saved_state.get("new_albums") or [])
+                    self._failed_total = int(saved_state.get("failed_albums") or 0)
                 else:
                     albums = None
                     start_index = 0
@@ -1286,7 +1497,8 @@ class SGSpider:
 
                 if not self.login():
                     print("Failed to log in. Exiting.")
-                    return
+                    self.feed_errors.append("login failed")
+                    return self._finish_health(feed_run, completed)
 
                 if albums is None:
                     if album_urls:
@@ -1297,7 +1509,7 @@ class SGSpider:
 
                 if not albums:
                     print("No albums found. Exiting.")
-                    return
+                    return self._finish_health(feed_run, True)
 
                 if start_index > 0:
                     print(f"\n=== Resuming: Processing albums {start_index + 1} to {len(albums)} ===")
@@ -1306,9 +1518,12 @@ class SGSpider:
 
                 failed_albums = 0
                 opened_since_restart = 0
+                stopped = False
                 for i in range(start_index, len(albums)):
                     album_url = albums[i]
                     print(f"\n[{i + 1}/{len(albums)}] {album_url}")
+                    key = self.album_key(album_url)
+                    was_indexed = key in self.album_index
 
                     opened = False
                     try:
@@ -1329,6 +1544,12 @@ class SGSpider:
                         failed_albums += 1
                         opened = True
 
+                    if key in self.album_index:
+                        if not was_indexed:
+                            self._new_albums.append(key)
+                    elif opened:
+                        self._failed_total += 1
+
                     if not album_urls:
                         self.save_state(albums, i + 1, total_downloaded)
 
@@ -1336,6 +1557,7 @@ class SGSpider:
                         print("\nToo many consecutive failures, attempting recovery...")
                         if not self.login():
                             print("Session lost and could not recover. Stopping.")
+                            stopped = True
                             break
                         failed_albums = 0
 
@@ -1349,18 +1571,31 @@ class SGSpider:
                                 print("Browser restart failed, attempting to continue...")
                                 if not self.login():
                                     print("Could not recover session. Stopping.")
+                                    stopped = True
                                     break
                         elif more_left:
                             self.album_delay()
 
-                self.clear_state()
+                completed = not stopped
+                if completed:
+                    self.clear_state()  # a stopped run keeps its state so the next one resumes
 
                 print("\n" + "=" * 60)
-                print(f"Finished! Downloaded {total_downloaded} images total.")
+                print(f"{'Finished' if completed else 'Stopped early'}! Downloaded {total_downloaded} images total, "
+                      f"{len(self._new_albums)} new album(s).")
                 print("=" * 60)
+                return self._finish_health(feed_run, completed)
             finally:
                 self.stop_browser()
                 print(self.profiler.summary())
+
+    def _finish_health(self, feed_run: bool, completed: bool) -> bool:
+        if not feed_run:
+            return self._failed_total == 0 and completed
+        record = self.evaluate_health(self.read_health(), self.feed_stats, self._new_albums,
+                                      self._failed_total, completed)
+        self.write_health(record)
+        return record["ok"]
 
 
 def main():
@@ -1397,8 +1632,10 @@ def main():
         levels = [int(x) for x in (args[2] if len(args) > 2 else "4,8,12,16").split(",")]
         dest = Path(args[3] if len(args) > 3 else "/tmp/sgspider-bench")
         sys.exit(0 if spider.bench_downloads(args[1].split(","), levels, dest) else 1)
-    # If album URLs provided as arguments, use them; otherwise collect from feed
-    spider.run(args or None)
+    # If album URLs provided as arguments, use them; otherwise collect from the feeds.
+    # Exit 3 = finished but the health guard found a problem (see the log / health file).
+    ok = spider.run(args or None)
+    sys.exit(0 if ok else 3)
 
 
 if __name__ == "__main__":

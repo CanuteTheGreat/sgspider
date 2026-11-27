@@ -14,3 +14,5 @@ suicidegirls
 old/
 geckodriver*
 __pycache__/
+.sgspider.health.json
+.sgspider.health.tmp

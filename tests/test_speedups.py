@@ -326,6 +326,8 @@ class SpeedupTests(unittest.TestCase):
 
     # -- feed
     def test_feed_collects_albums_via_condition_waits(self):
+        self.spider.feeds = ["sg"]
+        self.spider.feed_use_partial = False  # this fixture models the "Load more" button only
         albums = self.spider.collect_album_urls()
         self.assertEqual(len(albums), 5, albums)
         self.assertTrue(all("/album/" in a for a in albums))
