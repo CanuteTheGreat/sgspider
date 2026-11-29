@@ -115,6 +115,8 @@ IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".gif", ".webp")
 BLOCKED_RESOURCE_TYPES = {"image", "font", "media"}
 PART_PREFIX = ".sgpart-"  # in-progress downloads; renamed to the real name when complete
 MIN_VALID_IMAGE_SIZE = 10000
+MIN_PHOTO_BYTES = 1000  # a valid image smaller than this is a spacer pixel, not a photo
+SPACER = (None, False)  # download_image() result for a skipped spacer image
 
 # HTTP statuses worth retrying (rate limiting / transient server trouble).
 RETRYABLE_STATUSES = {408, 425, 429, 500, 502, 503, 504}
@@ -128,7 +130,27 @@ def looks_like_image(header: bytes) -> bool:
         or header[0:6] in (b"GIF87a", b"GIF89a")  # GIF
         or (header[0:4] == b"RIFF" and header[8:12] == b"WEBP")  # WebP
         or header[0:2] == b"BM"  # BMP
+        # Some older albums serve the photographer's original Photoshop file (or a TIFF)
+        # under the .jpg name; it is the real full-size photo, so keep it.
+        or header[0:4] == b"8BPS"  # Photoshop PSD/PSB
+        or header[0:4] in (b"II*\x00", b"MM\x00*")  # TIFF
     )
+
+
+# First path segment of the pages the site redirects to when the session is not logged in.
+AUTH_PAGE_SEGMENTS = {"join", "login", "signup", "register"}
+
+
+def is_auth_page(url: str) -> bool:
+    """True if URL is the site's login/join page (a logged-out redirect).
+
+    Only the first path segment counts: album slugs often contain these words
+    ("/girls/x/album/1/join-me-at-dawn/", "a-spike-lee-joint"), and a plain
+    substring test treated every such album as a login redirect and never
+    downloaded it.
+    """
+    parts = [p for p in urlparse(url).path.lower().split("/") if p]
+    return bool(parts) and parts[0] in AUTH_PAGE_SEGMENTS
 
 
 def parse_retry_after(value, now: float = None):
@@ -626,7 +648,8 @@ class SGSpider:
         real name only once it is complete and validated, so an interrupted run
         never leaves a partial file under a real image name.
 
-        Returns (success: bool, is_placeholder: bool).
+        Returns (success: bool, is_placeholder: bool), or SPACER ((None, False)) when
+        the URL is a valid but tiny spacer image that is not saved.
         """
         def do_download():
             sess = self.http_session()
@@ -668,8 +691,13 @@ class SGSpider:
                         return (False, True)  # Got placeholder - auth issue
                     if expected is not None and written != int(expected):
                         raise RetryableError(f"truncated: got {written} of {expected} bytes")
-                    if written < 1000 or not looks_like_image(header):
+                    if not looks_like_image(header):
                         raise RetryableError(f"not an image ({written} bytes)")
+                    if written < MIN_PHOTO_BYTES:
+                        # A valid but tiny image (the site lists a 43-byte 1x1 GIF spacer in
+                        # some albums): not a photo, so skip it instead of failing the album.
+                        part.unlink(missing_ok=True)
+                        return SPACER
                     t = time.time()
                     os.replace(part, save_path)
                     t_io += time.time() - t
@@ -749,8 +777,7 @@ class SGSpider:
     def is_logged_in(self) -> bool:
         """Check if we're currently logged in."""
         try:
-            url = self.page.url.lower()
-            if "login" in url or "join" in url:
+            if is_auth_page(self.page.url):
                 return False
 
             logged_in_selectors = [
@@ -1075,8 +1102,7 @@ class SGSpider:
             self.page.goto(album_url, wait_until="domcontentloaded")
             self.dismiss_age_gate()
 
-            current_url = self.page.url.lower()
-            if "join" in current_url or "login" in current_url:
+            if is_auth_page(self.page.url):
                 raise Exception("Redirected to login page")
 
             try:
@@ -1111,6 +1137,41 @@ class SGSpider:
         with self.profiler.phase("album page load+extract"):
             result = self.retry_operation(load_and_extract, f"extract images from {album_url}")
         return result if result else []
+
+    def album_unavailable_reason(self, album_url: str):
+        """Why an album page that is open in the browser has no photos, if the site says so.
+
+        Returns a short reason when the site itself shows the album has nothing to
+        download (removed, not published yet, or listed with zero photos), else None
+        (a real failure: layout change, logged out, ...). Logged out, the album info
+        API answers 400 exactly like an unpublished album does, so a login page or an
+        unconfirmed state never counts as "nothing to download".
+        """
+        try:
+            if is_auth_page(self.page.url):
+                return None
+            page = self.page.evaluate(
+                "() => ({h: ((document.querySelector('h1,h2') || {}).innerText || '').trim(),"
+                " t: (document.body ? document.body.innerText : '').slice(0, 20000)})"
+            )
+            if page["h"] == "404":
+                return "the album was removed from the site (404)"
+            if re.search(r"\bgoes up in\b", page["t"], re.IGNORECASE):
+                return "the album is not published yet"
+            m = re.search(r"/album/(\d+)(?:/|$)", urlparse(album_url).path)
+            if not m:
+                return None
+            resp = self.page.request.get(f"{self.base_url}/api/get_album_info/{m.group(1)}/",
+                                         timeout=self.album_wait_timeout)
+            if resp.status == 404:
+                return "the album was removed from the site"
+            if resp.status == 200:
+                info = resp.json()
+                if str(info.get("id")) == m.group(1) and info.get("photos") == []:
+                    return "the site lists no photos for this album"
+        except Exception as e:
+            print(f"  Could not check why the album is empty: {e}")
+        return None
 
     # ------------------------------------------------------------------ album index
 
@@ -1196,6 +1257,13 @@ class SGSpider:
         image_urls = self.extract_image_urls(album_url)
         self.profiler.count("albums opened")
         if not image_urls:
+            reason = self.album_unavailable_reason(album_url)
+            if reason:
+                # Nothing to download and nothing wrong on our side: not a failed album.
+                # It stays out of the index, so it is checked again whenever it is listed.
+                print(f"  No images: {reason}.")
+                self.profiler.count("albums with no photos on the site")
+                return (0, False, False)
             print("  No images found in album.")
             return (0, False, True)
         print(f"  Found {len(image_urls)} images")
@@ -1241,7 +1309,10 @@ class SGSpider:
                         except Exception as e:
                             success, is_placeholder = False, False
                             print(f"    Error: {path.name}: {e}")
-                        if success:
+                        if success is None:
+                            filenames.remove(path.name)  # spacer pixel: not part of the album
+                            print(f"    Skipped spacer image: {path.name}")
+                        elif success:
                             downloaded += 1
                             print(f"    Downloaded: {path.name}")
                         elif is_placeholder:

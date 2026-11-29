@@ -35,6 +35,19 @@ def make_jpeg(seed: int, size: int = 24000) -> bytes:
 
 PLACEHOLDER = make_jpeg(999, 15000)
 IMAGES = {f"img{n}.jpg": make_jpeg(n) for n in range(1, 13)}
+# Real cases from the Nov 2026 full backfill: an original Photoshop file served under a .jpg
+# name, and the site's 43-byte 1x1 transparent GIF spacer listed as an album photo.
+PSD = b"8BPS\x00\x01" + bytes(range(256)) * 100
+SPACER_GIF = (b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00!\xf9\x04\x01\x00\x00"
+              b"\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;")
+EXTRA_FILES = {"orig.jpg": PSD, "spacer.gif": SPACER_GIF}
+# Album pages with no photo grid, keyed by album id: (page html, album-info API status, API body)
+EMPTY_ALBUMS = {
+    "20": ("<h1>KIT</h1><p>Glitter Stars</p><a>View full-size</a>", 200, b'{"id": "20", "photos": []}'),
+    "21": ("<h1>404</h1><p>File not found</p>", 404, b"Album does not exist"),
+    "22": ("<h1>NAES</h1><p>SG SET BY MILLOUX GOES UP IN 3 MONTHS</p>", 400, b'{"Error": "1"}'),
+    "23": ("<h1>NEWLAYOUT</h1><div class='grid-v2'></div>", 400, b'{"Error": "1"}'),
+}
 SESSION_COOKIE = "sgsess=ok"
 
 
@@ -105,7 +118,18 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         base = f"http://127.0.0.1:{self.server.server_address[1]}"
         if path.startswith("/photos/sg/recent/"):
             return self._send(200, FEED_HTML.encode())
+        if path.startswith("/join/"):
+            return self._send(200, b"<!doctype html><html><body><h1>Join now</h1></body></html>")
+        if path.startswith("/api/get_album_info/"):
+            aid = path.rstrip("/").rsplit("/", 1)[-1]
+            _, status, body = EMPTY_ALBUMS.get(aid, (None, 400, b'{"Error": "1"}'))
+            return self._send(status, body, "application/json")
         if path.startswith("/girls/"):
+            aid = path.split("/album/")[1].split("/")[0] if "/album/" in path else ""
+            if aid in EMPTY_ALBUMS:
+                return self._send(200, f"<!doctype html><html><body>{EMPTY_ALBUMS[aid][0]}</body></html>".encode())
+            if aid == "30":
+                return self._send(200, album_html(sorted(IMAGES)[:2] + sorted(EXTRA_FILES), base).encode())
             names = sorted(IMAGES)[:6] if "/album/1/" in path else sorted(IMAGES)[6:]
             return self._send(200, album_html(names, base).encode())
         if path.startswith("/cloudfront/photos/"):
@@ -128,11 +152,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     self.close_connection = True  # drop the socket mid-body
                     return self._send(200, body, "image/jpeg", length=len(IMAGES[name]))
                 return self._send(status, b"busy", headers=headers)
-            if name not in IMAGES:
+            files = {**IMAGES, **EXTRA_FILES}
+            if name not in files:
                 return self._send(404, b"missing")
             if SESSION_COOKIE not in (self.headers.get("Cookie") or ""):
                 return self._send(200, PLACEHOLDER, "image/jpeg")  # what the CDN serves logged-out
-            return self._send(200, IMAGES[name], "image/jpeg")
+            return self._send(200, files[name], "image/jpeg")
         finally:
             with FX.lock:
                 FX.inflight -= 1
@@ -337,6 +362,54 @@ class SpeedupTests(unittest.TestCase):
         t = time.time()
         self.spider.album_delay()
         self.assertLess(time.time() - t, 0.05)
+
+
+    # -- Nov 2026 backfill failures
+    def test_auth_page_detection_ignores_album_slugs(self):
+        for url in ("https://x.com/join/", "https://x.com/login/?next=/girls/a/album/1/b/", "/signup"):
+            self.assertTrue(sgspider.is_auth_page(url), url)
+        for url in ("https://x.com/girls/nikita/album/4255646/join-me-at-dawn/",
+                    "https://x.com/girls/yuni/album/2904436/a-spike-lee-joint/",
+                    "https://x.com/girls/a/album/5/login-screen/", "https://x.com/"):
+            self.assertFalse(sgspider.is_auth_page(url), url)
+
+    def test_album_with_join_in_its_title_is_downloaded(self):
+        self.log_in_browser()
+        url = f"{self.base}/girls/nikita/album/7/join-me-at-dawn/"
+        count, auth_failure, opened = self.spider.process_album(url)
+        self.assertEqual((count, auth_failure, opened), (6, False, True))
+        self.assertIn("/girls/nikita/album/7/join-me-at-dawn", self.spider.album_index)
+
+    def test_real_login_redirect_still_detected(self):
+        self.spider.max_retries = 1
+        self.spider.page.goto(f"{self.base}/join/")
+        self.assertFalse(self.spider.is_logged_in())
+        self.assertIsNone(self.spider.album_unavailable_reason(f"{self.base}/girls/a/album/20/x/"))
+
+    def test_psd_original_kept_and_spacer_gif_skipped(self):
+        self.log_in_browser()
+        url = f"{self.base}/girls/whisper/album/30/fatum/"
+        count, auth_failure, opened = self.spider.process_album(url)
+        album_dir = self.spider.download_dir / "whisper" / "fatum"
+        self.assertEqual((count, auth_failure, opened), (3, False, True))
+        self.assertEqual((album_dir / "orig.jpg").read_bytes(), PSD)
+        self.assertNotIn("spacer.gif", self.files_in(album_dir))
+        entry = self.spider.album_index.get("/girls/whisper/album/30/fatum")
+        self.assertIsNotNone(entry, "album with a spacer pixel must still be marked complete")
+        self.assertEqual(entry["files"], sorted(sorted(IMAGES)[:2] + ["orig.jpg"]))
+        self.assertTrue(self.spider.album_already_complete(url, album_dir))
+
+    def test_albums_the_site_shows_as_empty_are_not_failures(self):
+        self.log_in_browser()
+        self.spider.max_retries = 1
+        self.spider.album_wait_timeout = 500
+        for aid in ("20", "21", "22"):
+            count, auth_failure, opened = self.spider.process_album(f"{self.base}/girls/a/album/{aid}/x/")
+            self.assertEqual((count, auth_failure, opened), (0, False, False), aid)
+        self.assertEqual(self.spider.album_index, {}, "empty albums stay unindexed so they are rechecked")
+        # No photo grid and the site does not say why (e.g. a layout change): still a failure.
+        count, auth_failure, opened = self.spider.process_album(f"{self.base}/girls/a/album/23/x/")
+        self.assertEqual((count, auth_failure, opened), (0, False, True))
 
 
 if __name__ == "__main__":
