@@ -1,0 +1,13 @@
+#!/sbin/openrc-run
+description="sgspider full-archive backfill (resumable, newest first)"
+supervisor=supervise-daemon
+command=/bin/sh
+command_args="/home/canutethegreat/sgspider/deploy/backfill-run.sh"
+command_user="canutethegreat:canutethegreat"
+directory=/home/canutethegreat/sgspider
+output_log=/home/canutethegreat/sgspider/backfill.log
+error_log=/home/canutethegreat/sgspider/backfill.log
+respawn_delay=30
+respawn_max=0
+depend() { need net localmount; after postfix; }
+status_extra() { :; }

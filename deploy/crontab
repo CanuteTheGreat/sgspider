@@ -1,0 +1,4 @@
+# hacktheplanet (HOGSMEADE guest) - times Pacific (guest TZ America/Los_Angeles)
+0 4 * * * nice -n 15 ionice -c3 /home/canutethegreat/sgspider/go.sh > /home/canutethegreat/sgspider/log.txt 2>&1
+0 6 * * * /usr/bin/python3 /home/canutethegreat/sg-daily-email/sg-daily-email.py > /dev/null 2>&1
+30 3 * * * [ "$(stat -c %s /home/canutethegreat/sgspider/backfill.log 2>/dev/null || echo 0)" -gt 209715200 ] && cp /home/canutethegreat/sgspider/backfill.log /home/canutethegreat/sgspider/backfill.log.1 && : > /home/canutethegreat/sgspider/backfill.log

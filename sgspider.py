@@ -237,6 +237,10 @@ class SGSpider:
         self.state_file = Path(__file__).parent / ".sgspider.state.json"
         self.album_index_file = Path(__file__).parent / ".sgspider.albums.json"
         self.album_index = {}
+        self.backfill_db_file = Path(__file__).parent / ".sgspider.backfill.db"
+        self.backfill_db = None      # sqlite index shared by --backfill and the daily run (see sgbackfill.py)
+        self.backfill_mode = False   # True: the sqlite index is the only album index (no JSON rewrite per album)
+        self.last_album_error = None
         self.profiler = Profiler()
 
         # Settings loaded from config (with defaults)
@@ -1099,7 +1103,10 @@ class SGSpider:
     def extract_image_urls(self, album_url: str) -> list:
         """Open an album page and return its full-size image URLs (query strings kept)."""
         def load_and_extract():
-            self.page.goto(album_url, wait_until="domcontentloaded")
+            resp = self.page.goto(album_url, wait_until="domcontentloaded")
+            if resp is not None and (resp.status == 429 or resp.status >= 500):
+                raise RetryableError(f"HTTP {resp.status} on album page",
+                                     parse_retry_after(resp.headers.get("retry-after")))
             self.dismiss_age_gate()
 
             if is_auth_page(self.page.url):
@@ -1179,7 +1186,17 @@ class SGSpider:
     def album_key(album_url: str) -> str:
         return urlparse(album_url).path.rstrip("/")
 
+    def open_backfill_db(self):
+        if self.backfill_db is None:
+            from sgbackfill import BackfillDB
+            self.backfill_db = BackfillDB(self.backfill_db_file)
+        return self.backfill_db
+
     def load_album_index(self):
+        try:
+            self.open_backfill_db()
+        except Exception as e:
+            print(f"Warning: could not open the backfill index ({e})")
         try:
             self.album_index = json.loads(self.album_index_file.read_text())
         except FileNotFoundError:
@@ -1219,9 +1236,9 @@ class SGSpider:
     def album_already_complete(self, album_url: str, album_dir: Path) -> bool:
         """True if the index says this album was fully downloaded and its files are still there."""
         entry = self.album_index.get(self.album_key(album_url))
-        if not entry:
-            return False
-        names = entry.get("files") or []
+        names = (entry or {}).get("files") or []
+        if not names and self.backfill_db is not None:
+            names = self.backfill_db.files_of(self.album_key(album_url)) or []
         if not names:
             return False
         with self.profiler.phase("skip check (album dir listing)"):
@@ -1229,7 +1246,19 @@ class SGSpider:
         return all(on_disk.get(n, 0) >= MIN_VALID_IMAGE_SIZE for n in names)
 
     def mark_album_complete(self, album_url: str, filenames: list):
-        self.album_index[self.album_key(album_url)] = {"files": sorted(filenames), "completed": int(time.time())}
+        key = self.album_key(album_url)
+        if self.backfill_db is not None:
+            from sgbackfill import verify_album_files
+            girl_name, album_name = self.parse_album_url(album_url)
+            ok, nbytes, problem = verify_album_files(self.download_dir / girl_name / album_name, filenames, MIN_PHOTO_BYTES)
+            if not ok:
+                self.last_album_error = f"verification failed: {problem}"
+                print(f"  VERIFY FAILED: {problem}")
+                return
+            self.backfill_db.mark_done(key, album_url, filenames, nbytes)
+        if self.backfill_mode:
+            return
+        self.album_index[key] = {"files": sorted(filenames), "completed": int(time.time())}
         self.save_album_index()
 
     # ------------------------------------------------------------------ albums
@@ -1669,9 +1698,40 @@ class SGSpider:
         return record["ok"]
 
 
+def run_backfill_cli(spider, mode: str) -> int:
+    """--backfill / --backfill-size / --backfill-status (see sgbackfill.py for the exit codes)."""
+    from sgbackfill import Backfill, IndexWalkError, EXIT_AUTH, EXIT_TRANSIENT, log
+    spider.load_credentials()
+    spider.backfill_mode = True
+    bf = Backfill(spider)
+    bf.load_config()
+    if "--limit" in sys.argv:
+        bf.limit = int(sys.argv[sys.argv.index("--limit") + 1])
+    if mode == "--backfill-status":
+        print(bf.progress_line())
+        for feed in spider.feeds:
+            print(f"feed {feed}: next_offset/done = {bf.db.feed_state(feed)}")
+        print("size report:", bf.db.get_meta("size_report"))
+        return 0
+    with sync_playwright() as playwright:
+        try:
+            spider.start_browser(playwright)
+            if not spider.login():
+                return bf.auth_stop("login failed")
+            return bf.run_size() if mode == "--backfill-size" else bf.run()
+        except IndexWalkError as e:
+            log(f"index walk problem: {e}")
+            return EXIT_TRANSIENT
+        finally:
+            spider.stop_browser()
+            print(spider.profiler.summary())
+
+
 def main():
     # Acquire exclusive lock to prevent multiple instances
-    lock_file = Path(__file__).parent / ".sgspider.lock"
+    # --backfill has its own lock so the daily run is never blocked by a long backfill
+    backfill_cmd = bool(sys.argv[1:]) and sys.argv[1] in ("--backfill", "--backfill-size")
+    lock_file = Path(__file__).parent / (".sgspider.backfill.lock" if backfill_cmd else ".sgspider.lock")
     lock_fp = open(lock_file, "w")
     try:
         fcntl.flock(lock_fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1703,6 +1763,8 @@ def main():
         levels = [int(x) for x in (args[2] if len(args) > 2 else "4,8,12,16").split(",")]
         dest = Path(args[3] if len(args) > 3 else "/tmp/sgspider-bench")
         sys.exit(0 if spider.bench_downloads(args[1].split(","), levels, dest) else 1)
+    if args and args[0] in ("--backfill", "--backfill-size", "--backfill-status"):
+        sys.exit(run_backfill_cli(spider, args[0]))
     # If album URLs provided as arguments, use them; otherwise collect from the feeds.
     # Exit 3 = finished but the health guard found a problem (see the log / health file).
     ok = spider.run(args or None)

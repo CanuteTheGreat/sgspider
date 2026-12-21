@@ -29,7 +29,7 @@ jobs:
           python3 -c "import playwright, importlib.metadata as m; print('playwright', m.version('playwright'), 'requests', m.version('requests'))"
       - name: Syntax check
         working-directory: src
-        run: python3 -m py_compile sgspider.py
+        run: python3 -m py_compile sgspider.py sgbackfill.py
       - name: Regression tests (real Chromium, local fixture only)
         working-directory: src
         run: python3 -m unittest discover -s tests -v
