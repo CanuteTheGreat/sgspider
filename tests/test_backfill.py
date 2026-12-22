@@ -49,14 +49,19 @@ class BackfillDBTest(unittest.TestCase):
         self.assertEqual(self.db.feed_state("sg"), (48, 1))
         self.assertEqual(self.db.total_albums(), 3)
 
-    def test_failed_album_is_parked_and_others_go_first(self):
+    def test_failed_album_waits_its_gap_and_is_parked_not_dropped(self):
+        cfg = dict(__import__("sgbackfill").DEFAULTS, max_album_attempts=2)
         self.add([10, 20])
-        self.db.mark_attempt(k(20), "boom", 2)
-        self.assertEqual(self.db.next_album(2)[0], k(10))  # attempts ASC beats newest-first
-        self.db.mark_attempt(k(20), "boom", 2)
-        self.assertEqual(self.db.state_of(k(20)), "failed")
+        self.db.mark_failure(k(20), "boom", cfg, "failed", now=0)
+        self.assertEqual(self.db.next_album(now=1)[0], k(10))  # 20 waits out its gap, the other goes first
         self.db.mark_done(k(10), "u", ["a.jpg"], 1)
-        self.assertIsNone(self.db.next_album(2))
+        self.assertIsNone(self.db.next_album(now=1))            # still waiting, but not forgotten
+        self.assertEqual(self.db.waiting(), 1)
+        self.assertEqual(self.db.next_album(now=700)[0], k(20))  # due after the 10 min gap
+        self.db.mark_failure(k(20), "boom", cfg, "failed", now=700)
+        self.assertEqual(self.db.state_of(k(20)), "failed")      # parked after max attempts ...
+        self.assertEqual(self.db.waiting(), 1)                   # ... and still counted as waiting
+        self.assertEqual(self.db.next_album(now=700 + 86400)[0], k(20))  # back in the next round
 
     def test_verify_album_files(self):
         d = Path(self.tmp.name) / "album"

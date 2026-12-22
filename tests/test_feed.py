@@ -280,6 +280,8 @@ class FeedCollectionTests(unittest.TestCase):
         s = make_spider(self.base)
         s.download_dir = self.tmp / "dl"
         s.album_index_file = self.tmp / "albums.json"
+        s.backfill_db_file = self.tmp / "backfill.db"  # never the live index
+        s.load_album_index()
         s.state_file = self.tmp / "state.json"
         s.health_file = self.tmp / "health.json"
         creds = configparser.ConfigParser(interpolation=None)

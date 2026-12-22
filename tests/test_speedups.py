@@ -11,6 +11,7 @@ Run with:  python -m unittest discover -s tests -v
 import collections
 import configparser
 import http.server
+import json
 import os
 import shutil
 import sys
@@ -122,8 +123,17 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return self._send(200, b"<!doctype html><html><body><h1>Join now</h1></body></html>")
         if path.startswith("/api/get_album_info/"):
             aid = path.rstrip("/").rsplit("/", 1)[-1]
-            _, status, body = EMPTY_ALBUMS.get(aid, (None, 400, b'{"Error": "1"}'))
-            return self._send(status, body, "application/json")
+            if aid in EMPTY_ALBUMS:
+                _, status, body = EMPTY_ALBUMS[aid]
+                return self._send(status, body, "application/json")
+            # the site's own photo list: the same photos the album page shows
+            if aid == "30":
+                names = sorted(IMAGES)[:2] + sorted(EXTRA_FILES)
+            else:
+                names = sorted(IMAGES)[:6] if aid == "1" else sorted(IMAGES)[6:]
+            photos = [{"album_photo_id": i, "number": i, "urls": {"original": f"{base}/cloudfront/photos/{n}?Signature=abc"}}
+                      for i, n in enumerate(names)]
+            return self._send(200, json.dumps({"id": int(aid), "photos": photos}).encode(), "application/json")
         if path.startswith("/girls/"):
             aid = path.split("/album/")[1].split("/")[0] if "/album/" in path else ""
             if aid in EMPTY_ALBUMS:
@@ -197,6 +207,8 @@ class SpeedupTests(unittest.TestCase):
         s.base_url = self.base
         s.download_dir = self.tmp / "dl"
         s.album_index_file = self.tmp / "albums.json"
+        s.backfill_db_file = self.tmp / "backfill.db"  # never the live index
+        s.load_album_index()
         s.state_file = self.tmp / "state.json"
         s.max_retries = 3
         s.retry_base_delay = 0.05

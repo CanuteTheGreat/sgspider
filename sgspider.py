@@ -81,6 +81,10 @@ DEFAULT_BLOCK_PAGE_ASSETS = True  # don't render images/fonts/media on listing p
 DEFAULT_FEED_WAIT_TIMEOUT = 5000  # ms to wait for more albums after load-more/scroll
 DEFAULT_FEED_MAX_IDLE = 3  # (scroll fallback) stop after N attempts that load nothing new
 DEFAULT_ALBUM_WAIT_TIMEOUT = 15000  # ms to wait for an album's photo links to appear
+# Requests to the site's album-list API (/api/get_album_info/ID/) are at least this many seconds apart.
+DEFAULT_API_MIN_INTERVAL = 1.5
+# A photo the image server answers 404/410 for on this many attempts of the album is recorded as removed.
+REMOVED_PHOTO_AFTER_ATTEMPTS = 2
 
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -241,6 +245,11 @@ class SGSpider:
         self.backfill_db = None      # sqlite index shared by --backfill and the daily run (see sgbackfill.py)
         self.backfill_mode = False   # True: the sqlite index is the only album index (no JSON rewrite per album)
         self.last_album_error = None
+        self.last_outcome = None     # result of the last process_album(): status done|short|failed|empty, counts, reason
+        self.api_min_interval = DEFAULT_API_MIN_INTERVAL
+        self._last_api = 0.0
+        self._api_lock = threading.Lock()
+        self._download_status = {}   # file name -> HTTP status of its last permanent download failure
         self.profiler = Profiler()
 
         # Settings loaded from config (with defaults)
@@ -323,6 +332,7 @@ class SGSpider:
             self.feed_wait_timeout = s.getint("feed_wait_timeout", self.feed_wait_timeout)
             self.feed_max_idle = max(1, s.getint("feed_max_idle", self.feed_max_idle))
             self.album_wait_timeout = s.getint("album_wait_timeout", self.album_wait_timeout)
+            self.api_min_interval = max(DEFAULT_API_MIN_INTERVAL, s.getfloat("api_min_interval", self.api_min_interval))
 
         # One-off overrides without editing the ini, e.g. a full backfill:
         #   SGSPIDER_RECENT_PERIOD=all python3 sgspider.py
@@ -671,6 +681,7 @@ class SGSpider:
                     )
                 if resp.status_code != 200:
                     self.profiler.count(f"HTTP {resp.status_code} responses")
+                    self._download_status[save_path.name] = resp.status_code
                     raise PermanentError(f"HTTP {resp.status_code}")
                 expected = resp.headers.get("Content-Length")
                 digest = hashlib.sha256()
@@ -1100,8 +1111,11 @@ class SGSpider:
             pass
         return "unknown", "unknown"
 
-    def extract_image_urls(self, album_url: str) -> list:
-        """Open an album page and return its full-size image URLs (query strings kept)."""
+    def extract_image_urls(self, album_url: str, expected: int = None) -> list:
+        """Open an album page and return its full-size image URLs (query strings kept).
+
+        The photo grid fills in after the page opens, so the list is read repeatedly until it has the
+        ``expected`` number of photos (when known) or has stopped growing for a couple of seconds."""
         def load_and_extract():
             resp = self.page.goto(album_url, wait_until="domcontentloaded")
             if resp is not None and (resp.status == 429 or resp.status >= 500):
@@ -1122,10 +1136,13 @@ class SGSpider:
                     pass
 
             # IMPORTANT: keep the full URL including query params - they may contain auth tokens
-            hrefs = self.page.evaluate(
+            read = lambda: self.page.evaluate(
                 "sel => Array.from(document.querySelectorAll(sel)).map(a => a.getAttribute('href'))",
                 ALBUM_PHOTO_SELECTOR,
             )
+            hrefs = read()
+            if hrefs:
+                hrefs = self.settle_hrefs(read, hrefs, expected)
             image_urls = []
             for href in hrefs:
                 if href and href not in image_urls:
@@ -1144,6 +1161,96 @@ class SGSpider:
         with self.profiler.phase("album page load+extract"):
             result = self.retry_operation(load_and_extract, f"extract images from {album_url}")
         return result if result else []
+
+    def settle_hrefs(self, read, hrefs, expected=None):
+        """Re-read the grid until it has `expected` photos, or (no count known) stopped growing for ~2 s.
+        Gives up after album_wait_timeout so a page that really has fewer photos is not waited on forever."""
+        deadline = time.time() + self.album_wait_timeout / 1000
+        stable = 0
+        while time.time() < deadline:
+            if expected is not None and len(set(hrefs)) >= expected:
+                break
+            if expected is None and stable >= 4:
+                break
+            self.sleep(0.5, "album grid settle")
+            now = read()
+            stable = stable + 1 if len(now) == len(hrefs) else 0
+            hrefs = now if len(now) >= len(hrefs) else hrefs
+        return hrefs
+
+    # ------------------------------------------------------------------ the site's own photo list
+
+    def fetch_album_api(self, album_id, min_interval: float = None):
+        """The site's photo list for an album: (HTTP status, JSON or None), or None when the site keeps failing.
+
+        One request at a time and never more often than every ``min_interval`` seconds (default api_min_interval);
+        429/5xx are retried with back-off (Retry-After honoured) by retry_operation."""
+        gap = self.api_min_interval if min_interval is None else max(min_interval, 0)
+        url = f"{self.base_url}/api/get_album_info/{album_id}/"
+
+        def call():
+            with self._api_lock:
+                wait = self._last_api + gap - time.monotonic()
+                if wait > 0:
+                    self.sleep(wait + random.uniform(0, 0.4), "api pacing")
+                try:
+                    resp = self.page.request.get(url, timeout=self.album_wait_timeout)
+                finally:
+                    self._last_api = time.monotonic()
+            if resp.status == 429 or resp.status >= 500:
+                raise RetryableError(f"HTTP {resp.status} on the album list", parse_retry_after(resp.headers.get("retry-after")))
+            if resp.status == 200:
+                return (200, resp.json())
+            return (resp.status, None)
+
+        return self.retry_operation(call, f"album list {album_id}")
+
+    @staticmethod
+    def plan_from_api(info: dict, key: str = "") -> dict:
+        """What the site says an album consists of.
+
+        entries: one per photo that has an image file: {"number", "url", "name"} (original size). Entries whose
+        image file is the same file (the site lists such photos separately) are all kept; the later ones get a
+        '__p<number>' file name so each listed photo has its own file. no_url: entries without any image file."""
+        photos = [p for p in (info.get("photos") or []) if isinstance(p, dict)]
+        photos.sort(key=lambda p: (p.get("number") if isinstance(p.get("number"), int) else 10**9, p.get("album_photo_id") or 0))
+        entries, names, no_url = [], set(), 0
+        for n, p in enumerate(photos):
+            urls = p.get("urls") or {}
+            url = urls.get("original")
+            if not url:
+                sizes = [(int(re.match(r"\d+", k).group()), v) for k, v in urls.items() if v and re.match(r"\d+", k)]
+                url = max(sizes)[1] if sizes else None
+            if not url:
+                no_url += 1
+                continue
+            number = p.get("number") if isinstance(p.get("number"), int) else n
+            name = SGSpider.image_filename(url, number)
+            if name in names:
+                stem, ext = os.path.splitext(name)
+                name = f"{stem}__p{number}{ext}"
+                while name in names:
+                    name = f"{stem}__p{number}_{len(names)}{ext}"
+            names.add(name)
+            entries.append({"number": number, "url": url, "name": name})
+        return {"entries": entries, "no_url": no_url, "total": len(photos)}
+
+    def album_dir_for(self, album_url: str) -> Path:
+        """Folder of an album. Two albums of one model with the same title get separate folders: the second one
+        is '<title>-<album id>'. The choice is stored in the index and never changes afterwards."""
+        if self.backfill_db is not None:
+            return self.download_dir / self.backfill_db.claim_dir(self.album_key(album_url), album_url)
+        girl_name, album_name = self.parse_album_url(album_url)
+        return self.download_dir / girl_name / album_name
+
+    def update_health_queue(self, counts: dict):
+        """Put the short/failed/parked counts into the health file (read by the daily email)."""
+        rec = self.read_health()
+        rec["queue"] = counts
+        rec["queue_updated"] = int(time.time())
+        tmp = self.health_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(rec, indent=1, sort_keys=True))
+        os.replace(tmp, self.health_file)
 
     def album_unavailable_reason(self, album_url: str):
         """Why an album page that is open in the browser has no photos, if the site says so.
@@ -1234,32 +1341,61 @@ class SGSpider:
         return files
 
     def album_already_complete(self, album_url: str, album_dir: Path) -> bool:
-        """True if the index says this album was fully downloaded and its files are still there."""
-        entry = self.album_index.get(self.album_key(album_url))
-        names = (entry or {}).get("files") or []
-        if not names and self.backfill_db is not None:
-            names = self.backfill_db.files_of(self.album_key(album_url)) or []
+        """True if the album was verified against the site's photo list and its files are still on disk.
+
+        Only the sqlite index counts: a record without the site's photo count (older versions) is not trusted,
+        the album is opened and compared once."""
+        db = self.backfill_db
+        key = self.album_key(album_url)
+        if db is None:  # no sqlite index at all (library use): the JSON index is all there is
+            names = (self.album_index.get(key) or {}).get("files") or []
+        elif not db.is_verified_done(key):
+            return False
+        else:
+            names = db.files_of(key) or []
         if not names:
             return False
         with self.profiler.phase("skip check (album dir listing)"):
             on_disk = self.list_album_dir(album_dir)
         return all(on_disk.get(n, 0) >= MIN_VALID_IMAGE_SIZE for n in names)
 
-    def mark_album_complete(self, album_url: str, filenames: list):
+    def mark_album_complete(self, album_url: str, filenames: list, expected: int = None, reason: str = None,
+                            album_dir: Path = None):
+        """Record an album as done (only called once every listed photo is on disk, or the gap has a reason)."""
         key = self.album_key(album_url)
+        if album_dir is None:
+            album_dir = self.album_dir_for(album_url)
         if self.backfill_db is not None:
             from sgbackfill import verify_album_files
-            girl_name, album_name = self.parse_album_url(album_url)
-            ok, nbytes, problem = verify_album_files(self.download_dir / girl_name / album_name, filenames, MIN_PHOTO_BYTES)
+            ok, nbytes, problem = verify_album_files(album_dir, filenames, MIN_PHOTO_BYTES)
             if not ok:
                 self.last_album_error = f"verification failed: {problem}"
                 print(f"  VERIFY FAILED: {problem}")
-                return
-            self.backfill_db.mark_done(key, album_url, filenames, nbytes)
-        if self.backfill_mode:
-            return
-        self.album_index[key] = {"files": sorted(filenames), "completed": int(time.time())}
-        self.save_album_index()
+                return False
+            self.backfill_db.mark_done(key, album_url, filenames, nbytes, expected=expected, reason=reason,
+                                       rel_dir=str(album_dir.relative_to(self.download_dir)))
+        if not self.backfill_mode:
+            self.album_index[key] = {"files": sorted(filenames), "completed": int(time.time())}
+            self.save_album_index()
+        return True
+
+    def note_outcome(self, album_url: str, status: str, error: str = None, **extra):
+        """Remember how an album ended; a failed or short album goes into the retry queue (daily run and backfill)."""
+        self.last_outcome = dict(status=status, error=error, **extra)
+        if error:
+            self.last_album_error = error
+        if status in ("short", "failed") and self.backfill_db is not None:
+            key = self.album_key(album_url)
+            self.backfill_db.ensure_album(key, album_url)
+            if status == "failed" and self.backfill_db.state_of(key) == "done":
+                return  # a done album the site could not be asked about: the audit looks at it, it stays done
+            self.backfill_db.mark_failure(key, error or status, getattr(self, "queue_cfg", self._queue_defaults()), status)
+            self.last_outcome["recorded"] = True
+
+    @staticmethod
+    def _queue_defaults():
+        from sgbackfill import DEFAULTS
+        return DEFAULTS
 
     # ------------------------------------------------------------------ albums
 
@@ -1270,64 +1406,94 @@ class SGSpider:
 
     def process_album(self, album_url: str) -> tuple:
         """
-        Process a single album: extract and download all images.
+        Process a single album: the site's photo list decides what the album consists of; every listed photo
+        is downloaded, and the album only counts as done when each of them is on disk (or a shortfall has a
+        recorded reason).
 
-        Returns (downloaded_count, auth_failure, opened_page).
+        Returns (downloaded_count, auth_failure, opened_page). The outcome (done/short/failed/empty) is left in
+        self.last_outcome; failed and short albums are already back in the retry queue when this returns.
         """
-        girl_name, album_name = self.parse_album_url(album_url)
-        album_dir = self.download_dir / girl_name / album_name
-        print(f"\n  Album: {girl_name}/{album_name}")
+        self.last_outcome = None
+        self.last_album_error = None
+        key = self.album_key(album_url)
+        album_dir = self.album_dir_for(album_url)
+        print(f"\n  Album: {album_dir.relative_to(self.download_dir)}")
+        m = re.search(r"/album/(\d+)", urlparse(album_url).path)
+        album_id = m.group(1) if m else None
 
         if self.skip_completed_albums and self.album_already_complete(album_url, album_dir):
-            print("  Already complete on disk (album index) - skipped without opening")
+            print("  Already complete on disk (verified against the site's list) - skipped without opening")
             self.profiler.count("albums skipped (index)")
+            self.last_outcome = {"status": "done", "skipped": True}
             return (0, False, False)
 
-        image_urls = self.extract_image_urls(album_url)
+        # 1. the site's own list of photos
+        if album_id is None:
+            self.note_outcome(album_url, "failed", "not an album URL")
+            return (0, False, True)
+        res = self.fetch_album_api(album_id)
         self.profiler.count("albums opened")
-        if not image_urls:
-            reason = self.album_unavailable_reason(album_url)
+        if res is None:
+            self.note_outcome(album_url, "failed", "the site's photo list could not be read (site errors)")
+            return (0, False, True)
+        status, info = res
+        if status == 404:
+            print("  No images: the album was removed from the site.")
+            self.note_outcome(album_url, "empty", "the album was removed from the site")
+            return (0, False, False)
+        if status != 200 or not isinstance(info, dict):
+            # logged out or not published: the page tells which (a login redirect is a failure, not an empty album)
+            try:
+                page_urls = self.extract_image_urls(album_url)
+            except Exception as e:
+                self.note_outcome(album_url, "failed", f"{e}")
+                return (0, False, True)
+            reason = None if page_urls else self.album_unavailable_reason(album_url)
             if reason:
-                # Nothing to download and nothing wrong on our side: not a failed album.
-                # It stays out of the index, so it is checked again whenever it is listed.
                 print(f"  No images: {reason}.")
                 self.profiler.count("albums with no photos on the site")
+                self.note_outcome(album_url, "empty", reason)
                 return (0, False, False)
-            print("  No images found in album.")
+            self.note_outcome(album_url, "failed", f"the site's photo list answered HTTP {status}; the photo count cannot be checked")
             return (0, False, True)
-        print(f"  Found {len(image_urls)} images")
+
+        plan = self.plan_from_api(info, key)
+        entries = plan["entries"]
+        if not entries:
+            reason = ("the site lists no photos for this album" if plan["total"] == 0
+                      else f"none of the {plan['total']} entries of this album has an image file")
+            print(f"  No images: {reason}.")
+            self.profiler.count("albums with no photos on the site")
+            self.note_outcome(album_url, "empty", reason)
+            return (0, False, False)
+        print(f"  The site lists {plan['total']} photos ({len(entries)} with an image file)")
 
         if self.placeholder_hash is None:
-            self.capture_placeholder_hash(image_urls[0].split("?")[0])
+            self.capture_placeholder_hash(entries[0]["url"].split("?")[0])
 
         with self.profiler.phase("existing-file check (dir listing)"):
             on_disk = self.list_album_dir(album_dir)
 
-        jobs = []
-        filenames = []
-        skipped = 0
-        for n, img_url in enumerate(image_urls, 1):
-            filename = self.image_filename(img_url, n)
-            if filename in filenames:
-                continue  # two URLs for the same file: fetch it once
-            filenames.append(filename)
-            save_path = album_dir / filename
-            if filename in on_disk:
-                if self.is_valid_existing_file(save_path, on_disk[filename]):
+        jobs, skipped = [], 0
+        for e in entries:
+            save_path = album_dir / e["name"]
+            if e["name"] in on_disk:
+                if self.is_valid_existing_file(save_path, on_disk[e["name"]]):
                     skipped += 1
                     continue
-                print(f"    Replacing corrupted: {filename}")
+                print(f"    Replacing corrupted: {e['name']}")
                 try:
                     save_path.unlink()
                 except OSError:
                     pass
-            jobs.append((img_url, save_path))
+            jobs.append((e["url"], save_path))
 
-        downloaded = 0
-        failed = 0
-        placeholders = 0
+        downloaded = failed = placeholders = 0
+        spacers, failed_names = [], []
         if jobs:
             self.sync_cookies()
+            for _, p in jobs:
+                self._download_status.pop(p.name, None)
             with self.profiler.phase("image downloads (wall, per album)"):
                 with ThreadPoolExecutor(max_workers=min(self.download_concurrency, len(jobs))) as pool:
                     futures = {pool.submit(self.download_image, u, p): p for u, p in jobs}
@@ -1339,7 +1505,7 @@ class SGSpider:
                             success, is_placeholder = False, False
                             print(f"    Error: {path.name}: {e}")
                         if success is None:
-                            filenames.remove(path.name)  # spacer pixel: not part of the album
+                            spacers.append(path.name)  # 1x1 spacer pixel: listed by the site, not a photo
                             print(f"    Skipped spacer image: {path.name}")
                         elif success:
                             downloaded += 1
@@ -1352,6 +1518,7 @@ class SGSpider:
                                     f.cancel()
                         else:
                             failed += 1
+                            failed_names.append(path.name)
                             print(f"    Failed: {path.name}")
             self.profiler.count("images downloaded", downloaded)
 
@@ -1362,9 +1529,39 @@ class SGSpider:
 
         if placeholders >= 2:
             print("  Multiple placeholder images detected - session expired!")
+            self.last_outcome = {"status": "auth", "error": "placeholder images (session expired?)"}
             return (downloaded, True, True)
-        if failed == 0 and placeholders == 0:
-            self.mark_album_complete(album_url, filenames)
+
+        # 2. count and identity: every listed photo must be a file in the album folder
+        spacer_set = set(spacers)
+        wanted = [e["name"] for e in entries if e["name"] not in spacer_set]
+        final = self.list_album_dir(album_dir)
+        missing = sorted(n for n in wanted if final.get(n, 0) < MIN_VALID_IMAGE_SIZE)
+        reasons = []
+        if missing:
+            # photos the image server itself says are gone (HTTP 404/410 on repeated attempts) are a recorded shortfall
+            gone = [n for n in missing if self._download_status.get(n) in (404, 410)]
+            attempts = self.backfill_db.attempts_of(key) if self.backfill_db is not None else 0
+            if len(gone) == len(missing) and attempts >= REMOVED_PHOTO_AFTER_ATTEMPTS:
+                reasons.append(f"{len(gone)} photo(s) are no longer on the image server (HTTP {self._download_status[gone[0]]})")
+                wanted = [n for n in wanted if n not in gone]
+                missing = []
+        if missing:
+            have = len(wanted) - len(missing)
+            err = f"{len(missing)} of {len(wanted)} listed photos are missing (site lists {plan['total']})"
+            print(f"  INCOMPLETE: {err}")
+            self.note_outcome(album_url, "short" if have else "failed", err, have=have, expected=plan["total"])
+            return (downloaded, False, True)
+        if plan["no_url"]:
+            reasons.append(f"{plan['no_url']} listed entr{'y has' if plan['no_url'] == 1 else 'ies have'} no image file (video or removed)")
+        if spacers:
+            reasons.append(f"{len(spacers)} listed entr{'y is' if len(spacers) == 1 else 'ies are'} 1x1 spacer images, not saved")
+        reason = "; ".join(reasons) or None
+        if not self.mark_album_complete(album_url, wanted, expected=plan["total"], reason=reason, album_dir=album_dir):
+            self.note_outcome(album_url, "failed", self.last_album_error or "verification failed")
+            return (downloaded, False, True)
+        print(f"  Verified: {len(wanted)} of {plan['total']} listed photos are on disk" + (f" ({reason})" if reason else ""))
+        self.last_outcome = {"status": "done", "have": len(wanted), "expected": plan["total"], "reason": reason}
         return (downloaded, False, True)
 
     # ------------------------------------------------------------------ health guard
@@ -1421,6 +1618,15 @@ class SGSpider:
 
     def write_health(self, record: dict):
         """Persist the health record (read by the daily email) and print its warnings."""
+        try:
+            if self.backfill_db is not None:
+                record["queue"] = self.backfill_db.queue_counts()
+                record["queue_updated"] = int(time.time())
+                q = record["queue"]
+                if q["short"] or q["failed"] or q["parked"]:
+                    print(f"  albums waiting for a retry: {q['short']} short, {q['failed']} failed, {q['parked']} parked")
+        except Exception as e:
+            print(f"Warning: could not read the retry queue: {e}")
         try:
             tmp = self.health_file.with_suffix(".tmp")
             tmp.write_text(json.dumps(record, indent=1, sort_keys=True))
@@ -1626,6 +1832,7 @@ class SGSpider:
                     was_indexed = key in self.album_index
 
                     opened = False
+                    self.last_outcome = None
                     try:
                         count, auth_failure, opened = self.process_album(album_url)
                         total_downloaded += count
@@ -1643,12 +1850,20 @@ class SGSpider:
                         print(f"  Error processing album: {e}")
                         failed_albums += 1
                         opened = True
+                        self.last_outcome = {"status": "failed", "error": f"{type(e).__name__}: {e}"}
 
-                    if key in self.album_index:
+                    outcome = self.last_outcome or {}
+                    if key in self.album_index and outcome.get("status", "done") == "done":
                         if not was_indexed:
                             self._new_albums.append(key)
                     elif opened:
                         self._failed_total += 1
+                        if not outcome.get("recorded") and self.backfill_db is not None and outcome.get("status") != "auth":
+                            # an exception inside process_album: still queue the album for a later retry
+                            self.backfill_db.ensure_album(key, album_url)
+                            if self.backfill_db.state_of(key) != "done":
+                                self.backfill_db.mark_failure(key, outcome.get("error") or "error while processing",
+                                                              self._queue_defaults(), "failed")
 
                     if not album_urls:
                         self.save_state(albums, i + 1, total_downloaded)
@@ -1705,6 +1920,7 @@ def run_backfill_cli(spider, mode: str) -> int:
     spider.backfill_mode = True
     bf = Backfill(spider)
     bf.load_config()
+    spider.queue_cfg = bf.cfg
     if "--limit" in sys.argv:
         bf.limit = int(sys.argv[sys.argv.index("--limit") + 1])
     if mode == "--backfill-status":
@@ -1713,6 +1929,17 @@ def run_backfill_cli(spider, mode: str) -> int:
             print(f"feed {feed}: next_offset/done = {bf.db.feed_state(feed)}")
         print("size report:", bf.db.get_meta("size_report"))
         return 0
+    if mode == "--backfill-fix-folders":
+        bf.fix_shared_folders()
+        return 0
+    if mode == "--backfill" and not bf.has_work():
+        # nothing due: no login, no requests; waiting albums are looked at again by the supervisor later
+        bf.write_queue_health()
+        code = bf.exit_when_idle()
+        if code == 0:
+            bf.notify("complete", "backfill complete", bf.progress_line())
+        log(f"nothing to do now ({bf.progress_line()})")
+        return code
     with sync_playwright() as playwright:
         try:
             spider.start_browser(playwright)
@@ -1730,7 +1957,7 @@ def run_backfill_cli(spider, mode: str) -> int:
 def main():
     # Acquire exclusive lock to prevent multiple instances
     # --backfill has its own lock so the daily run is never blocked by a long backfill
-    backfill_cmd = bool(sys.argv[1:]) and sys.argv[1] in ("--backfill", "--backfill-size")
+    backfill_cmd = bool(sys.argv[1:]) and sys.argv[1] in ("--backfill", "--backfill-size", "--backfill-fix-folders")
     lock_file = Path(__file__).parent / (".sgspider.backfill.lock" if backfill_cmd else ".sgspider.lock")
     lock_fp = open(lock_file, "w")
     try:
@@ -1763,7 +1990,7 @@ def main():
         levels = [int(x) for x in (args[2] if len(args) > 2 else "4,8,12,16").split(",")]
         dest = Path(args[3] if len(args) > 3 else "/tmp/sgspider-bench")
         sys.exit(0 if spider.bench_downloads(args[1].split(","), levels, dest) else 1)
-    if args and args[0] in ("--backfill", "--backfill-size", "--backfill-status"):
+    if args and args[0] in ("--backfill", "--backfill-size", "--backfill-status", "--backfill-fix-folders"):
         sys.exit(run_backfill_cli(spider, args[0]))
     # If album URLs provided as arguments, use them; otherwise collect from the feeds.
     # Exit 3 = finished but the health guard found a problem (see the log / health file).
