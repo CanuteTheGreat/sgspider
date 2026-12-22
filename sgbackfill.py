@@ -739,3 +739,11 @@ class Backfill:
 
 class IndexWalkError(Exception):
     pass
+
+
+if __name__ == "__main__":
+    # "python3 sgbackfill.py --backfill" is "python3 sgspider.py --backfill" (the service runs it under this name)
+    import sgspider
+    if len(sys.argv) == 1:
+        sys.argv.append("--backfill")
+    sgspider.main()

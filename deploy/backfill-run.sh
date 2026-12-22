@@ -9,7 +9,7 @@ while :; do
 		if [ -e ".sgspider.backfill.$m" ]; then sleep 600; continue 2; fi
 	done
 	echo "=== $(date '+%F %T %Z') backfill start ==="
-	$PY -u sgspider.py --backfill
+	$PY -u sgbackfill.py --backfill
 	rc=$?
 	echo "=== $(date '+%F %T %Z') backfill exited rc=$rc ==="
 	case $rc in
