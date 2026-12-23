@@ -1,14 +1,17 @@
 """SG daily email: one random album from the archive, images embedded (the old hotlink bucket is gone).
 
 Sends through the local postfix (relay: Resend). Same sender/recipient as on ollivanders.
-Images are attached inline (cid) up to MAX_BYTES so the mail stays deliverable.
+The whole album goes in: each photo as a smaller copy (the originals are several MB each, so only 3 of 58 fitted
+before 2026-12-23). If an album is still too big at MAX_BYTES, the copies get smaller step by step; nothing is left out silently.
 """
 import html
+import io
 import json
 import os
 import random
 import smtplib
 import sqlite3
+import sys
 import time
 from datetime import datetime
 from email.mime.image import MIMEImage
@@ -19,9 +22,41 @@ BASE_PATH = "/home/canutethegreat/sgspider/suicidegirls/"
 HEALTH_FILE = "/home/canutethegreat/sgspider/.sgspider.health.json"
 BACKFILL_DB = "/home/canutethegreat/sgspider/.sgspider.backfill.db"
 FROM_EMAIL = "sg-daily-email@canutethegreat.com"
-EMAIL_TO = "canutethegreat@gmail.com"
+EMAIL_TO = "sg-daily-email@canutethegreat.com"
+###EMAIL_TO = "canutethegreat@gmail.com"
 MAX_BYTES = 12 * 1024 * 1024
 EXTS = (".png", ".jpg", ".jpeg")
+STEPS = ((1000, 80), (800, 75), (600, 70), (450, 60))  # longest side in px, JPEG quality
+
+
+def small_copy(path, side, quality):
+    from PIL import Image, ImageOps
+    with Image.open(path) as im:
+        im.draft("RGB", (side * 2, side * 2))
+        im = ImageOps.exif_transpose(im).convert("RGB")
+        im.thumbnail((side, side))
+        out = io.BytesIO()
+        im.save(out, "JPEG", quality=quality, optimize=True)
+        return out.getvalue()
+
+
+def album_images(album, files):
+    """[(name, bytes)] for every photo that can be read, small enough together; second value: names that cannot be read."""
+    for side, quality in STEPS:
+        ok, bad, used = [], [], 0
+        for f in files:
+            try:
+                data = small_copy(os.path.join(album, f), side, quality)
+            except Exception:
+                bad.append(f)
+                continue
+            used += len(data)
+            if used > MAX_BYTES:
+                break
+            ok.append((f, data))
+        else:
+            return ok, bad
+    return ok, bad
 
 
 def pick_album(base_path):
@@ -65,21 +100,17 @@ def backfill_line():
 
 
 def main():
-    album = pick_album(BASE_PATH)
+    album = next((a for a in sys.argv[1:] if not a.startswith("-")), None) or pick_album(BASE_PATH)
     if not album:
         print("No albums on disk yet.")
         return
     files = sorted(f for f in os.listdir(album) if f.lower().endswith(EXTS) and not f.startswith("."))
-    chosen, used = [], 0
-    for f in files:
-        size = os.path.getsize(os.path.join(album, f))
-        if used + size > MAX_BYTES:
-            continue
-        chosen.append(f)
-        used += size
+    chosen, bad = album_images(album, files)
     rel = os.path.relpath(album, BASE_PATH)
     body = "<html><body>" + health_banner()
     body += f"<p><b>{html.escape(rel)}</b> ({len(chosen)} of {len(files)} images)</p>"
+    if bad:
+        body += f"<p><small>{len(bad)} file(s) could not be read</small></p>"
     for i, _ in enumerate(chosen):
         body += f'<p><img src="cid:img{i}" width="400"></p>'
     bf = backfill_line()
@@ -93,12 +124,14 @@ def main():
     alt = MIMEMultipart("alternative")
     alt.attach(MIMEText(body, "html"))
     msg.attach(alt)
-    for i, f in enumerate(chosen):
-        with open(os.path.join(album, f), "rb") as fh:
-            img = MIMEImage(fh.read())
+    for i, (f, data) in enumerate(chosen):
+        img = MIMEImage(data, "jpeg")
         img.add_header("Content-ID", f"<img{i}>")
-        img.add_header("Content-Disposition", "inline", filename=f)
+        img.add_header("Content-Disposition", "inline", filename=os.path.splitext(f)[0] + ".jpg")
         msg.attach(img)
+    if "--dry-run" in sys.argv:
+        print(f"{rel}: {len(chosen)} of {len(files)}, mail {len(msg.as_string())/2**20:.1f} MB, unreadable {len(bad)}")
+        return
     try:
         with smtplib.SMTP("localhost", timeout=60) as server:
             server.sendmail(FROM_EMAIL, [EMAIL_TO], msg.as_string())
